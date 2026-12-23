@@ -324,249 +324,173 @@ isatpanel <- function(
     mxnames <- append(paste0("ar",1:ar),mxnames)
   }
 
+  times <- sort(unique(time))
+  Tsample <- length(times)
+  ids <- unique(id)
+  N <- length(ids)
+
   df_base <- df
+
+  # Merge x and y while preserving x's original row order.
+  merge_preserve_order <- function(x, y, by, all.x = TRUE) {
+    row_order_col <- "..orig_row_order.."
+    x[[row_order_col]] <- seq_len(nrow(x))
+    merged <- merge(x, y, by = by, all.x = all.x, sort = FALSE)
+    merged <- merged[order(merged[[row_order_col]]), , drop = FALSE]
+    merged[[row_order_col]] <- NULL
+    rownames(merged) <- NULL
+    merged
+  }
+
+  # Drop all-zero and duplicated indicator columns and return a matrix.
+  clean_indicator_matrix <- function(current) {
+    ind <- current[, !names(current) %in% c("id", "time"), drop = FALSE]
+    ind <- ind[, colSums(ind != 0) > 0, drop = FALSE]
+    drop <- union(
+      which(duplicated(as.list(ind), fromLast = TRUE)),
+      which(duplicated(as.list(ind), fromLast = FALSE))
+    )
+    if (!identical(drop, integer(0))) {
+      ind <- ind[, -drop, drop = FALSE]
+    }
+    as.matrix(ind)
+  }
+
+  # Zero out unit-time indicator columns excluded by a time subset argument.
+  zero_excluded_times <- function(mat, prefix, time_subset) {
+    if (is.null(time_subset)) {
+      return(mat)
+    }
+    if (!is.list(time_subset)) {
+      keep_cols <- paste0(prefix, rep(ids, each = length(time_subset)), ".", rep(time_subset, times = N))
+    } else {
+      time_df <- do.call(
+        rbind,
+        lapply(seq_along(time_subset), function(idx) {
+          if (is.null(time_subset[[idx]])) return(NULL)
+          data.frame(id = names(time_subset)[idx], time = time_subset[[idx]])
+        })
+      )
+      keep_cols <- if (!is.null(time_df) && nrow(time_df) > 0) {
+        paste0(prefix, time_df$id, ".", time_df$time)
+      } else {
+        character(0)
+      }
+    }
+    mat[, !names(mat) %in% c("time", "id", keep_cols)] <- 0
+    mat
+  }
 
   # Break Methods ------------
   BreakList <- list()
   ## jsis = TRUE --------
   if (jsis) {
-    jsis_df <- cbind(data.frame(time = unique(time)),gets::sim(Tsample))
-
-    # merge with df to ensure order is correct
-    current <- merge(df,jsis_df, by = "time", all.x = TRUE, sort = FALSE)
-    # delete any columns that are 0 (can be included if panel not balanced)
-    current <- current[, colSums(current != 0) > 0]
-    # remove any duplicate columns
-    drop <- union(which(duplicated(as.list(current),fromLast = TRUE)),which(duplicated(as.list(current),fromLast = FALSE)))
-    if (!identical(drop,integer(0))) {
-      current <- current[,-drop]
+    jsis_df <- cbind(data.frame(time = times), gets::sim(Tsample))
+    current <- merge_preserve_order(df, jsis_df, by = "time", all.x = TRUE)
+    BreakList <- c(BreakList, list(jsis = clean_indicator_matrix(current)))
+    if (effect %in% c("twoways", "time")) {
+      message("\nInformation: JSIS will normally not be retained when effects are 'twoways' or 'time' as they will be collinear with the Time Fixed Effects. This is not a problem though as they are dropped in the estimation procedure.\n")
     }
-    current <- current[order(current$id, current$time),]
-    # Add to Breaklist (uis list)
-    BreakList <- c(BreakList,list(jsis = as.matrix(current[,!names(current) %in% c("id","time")])))
-    if(effect %in% c("twoways","time")){message("\nInformation: JSIS will normally not be retained when effects are 'twoways' or 'time' as they will be collinear with the Time Fixed Effects. This is not a problem though as they are dropped in the estimation procedure.\n")}
   }
 
   #jiis = TRUE - This is just like a time FE
   if (jiis) {
-    jiis_df <- cbind(data.frame(time = unique(time)),gets::iim(Tsample))
-
-    # merge with df to ensure order is correct
-    current <- merge(df,jiis_df, by = "time", all.x = TRUE, sort = FALSE)
-    # delete any columns that are 0 (can be included if panel not balanced)
-    current <- current[, colSums(current != 0) > 0]
-    # remove any duplicate columns
-    drop <- union(which(duplicated(as.list(current),fromLast = TRUE)),which(duplicated(as.list(current),fromLast = FALSE)))
-    if (!identical(drop,integer(0))) {
-      current <- current[,-drop]
-    }
-    # Add to Breaklist (uis list)
-    BreakList <- c(BreakList,list(jiis = as.matrix(current[,!names(current) %in% c("id","time")])))
+    jiis_df <- cbind(data.frame(time = times), gets::iim(Tsample))
+    current <- merge_preserve_order(df, jiis_df, by = "time", all.x = TRUE)
+    BreakList <- c(BreakList, list(jiis = clean_indicator_matrix(current)))
   }
 
   ## fesis = TRUE ------
   if (fesis) {
-    # Create a balanced data.frame
-    df_balanced <- data.frame(id = rep(unique(id),each = Tsample),time = rep(unique(time),N))
-    # Extract the names for the balanced data.frame
-    # find the minimum time for each id
-    fesis_names_mintime <- aggregate(df$time, by = list(df$id), min)
-    names(fesis_names_mintime) <- c("id","mintime")
-    # remove the mintime for each id
-    fesis_names_merged <- merge(df_balanced, fesis_names_mintime, by = "id", sort = FALSE)
-    fesis_names_intermed <- fesis_names_merged[fesis_names_merged$time != fesis_names_merged$mintime,c("id","time")]
-
-    fesis_names <- paste0("fesis",fesis_names_intermed$id,".",fesis_names_intermed$time)
+    df_balanced <- data.frame(id = rep(ids, each = Tsample), time = rep(times, N))
+    fesis_names <- paste0("fesis", rep(ids, each = Tsample - 1), ".", rep(times[-1], N))
 
     sistlist <- do.call("list", rep(list(as.matrix(gets::sim(Tsample))), N))
     fesis_df <- as.data.frame(as.matrix(Matrix::bdiag(sistlist)))
     names(fesis_df) <- fesis_names
 
-    fesis_df <- cbind(df_balanced,fesis_df)
+    fesis_df <- cbind(df_balanced, fesis_df)
 
     # Set all indicators to 0 for ids which are not in fesis_id
-    fesis_df[!fesis_df$id %in% fesis_id,!names(fesis_df) %in% c("id","time")] <- 0
+    fesis_df[!fesis_df$id %in% fesis_id, !names(fesis_df) %in% c("id", "time")] <- 0
 
     # Set all indicators to 0 for time periods which are not in fesis_time
-    if(!is.null(fesis_time)){
-      if(!is.list(fesis_time)){
-        fesis_df[,!names(fesis_df) %in% c("time","id",paste0("fesis",fesis_names_intermed$id,".",fesis_time))] <- 0
-      } else {
-        fesis_time_df <- data.frame()
-        # cycle through the elements of the list and create a data.frame with the ids and times
-        for(fesis_time_len in 1:length(fesis_time)){
-          if(is.null(fesis_time[[fesis_time_len]])){next}
-          fesis_time_df <- rbind(fesis_time_df,
-                                 data.frame(id = names(fesis_time)[fesis_time_len],
-                                            time = fesis_time[[fesis_time_len]]))
-        }
-        fesis_df[,!names(fesis_df) %in% c("time","id",paste0("fesis",fesis_time_df$id,".",fesis_time_df$time))] <- 0
-      }
-    }
+    fesis_df <- zero_excluded_times(fesis_df, "fesis", fesis_time)
 
-
-    # merge with df to ensure order is correct
-    current <- merge(df,fesis_df,by = c("id","time"),all.x = TRUE, sort = FALSE)
-    # delete any columns that are 0 (can be included if panel not balanced)
-    current <- current[, colSums(current != 0) > 0]
-    # remove any duplicate columns
-    drop <- union(which(duplicated(as.list(current),fromLast = TRUE)),which(duplicated(as.list(current),fromLast = FALSE)))
-    if (!identical(drop,integer(0))) {
-      current <- current[,-drop]
-    }
-
-
-    # Add to Breaklist (uis list)
-    BreakList <- c(BreakList,list(fesis = as.matrix(current[,!names(current) %in% c("id","time")])))
+    current <- merge_preserve_order(df, fesis_df, by = c("id", "time"), all.x = TRUE)
+    BreakList <- c(BreakList, list(fesis = clean_indicator_matrix(current)))
   }
 
   ## csis = TRUE --------------
   if (csis) {
-    csis_init <- cbind(data.frame(time = unique(time)),gets::sim(Tsample))
-    names(csis_init) <- c("time",paste0("csis",unique(time)[-1]))
-    csis_init <- merge(df_base,csis_init,by = "time",sort = FALSE)
-    csis_df <- csis_init[,c("id","time")]
+    csis_init <- cbind(data.frame(time = times), gets::sim(Tsample))
+    names(csis_init) <- c("time", paste0("csis", times[-1]))
+    csis_init <- merge_preserve_order(df_base, csis_init, by = "time", all.x = TRUE)
+    csis_base <- csis_init[, !names(csis_init) %in% c("id", "time"), drop = FALSE]
+    csis_df <- df_base[, c("id", "time")]
 
     for (i in csis_var) {
-      csis_intermed <- csis_init[,!names(csis_init) %in% c("id","time")] * mxreg[,i]
-      names(csis_intermed) <- paste0(i,".",names(csis_intermed))
-      if(!is.null(csis_time)){
-        csis_intermed[,!names(csis_intermed) %in% c("time","id",paste0(i,".csis",csis_time))] <- 0
+      csis_intermed <- csis_base * mxreg[, i]
+      names(csis_intermed) <- paste0(i, ".", names(csis_intermed))
+      if (!is.null(csis_time)) {
+        csis_intermed[, !names(csis_intermed) %in% c("time", "id", paste0(i, ".csis", csis_time))] <- 0
       }
-      csis_df <- cbind(csis_df,csis_intermed)
+      csis_df <- cbind(csis_df, csis_intermed)
     }
 
-
-
-    # merge with df to ensure order is correct
-    current <- merge(df,csis_df,by = c("id","time"),all.x = TRUE, sort = FALSE)
-    # delete any columns that are 0 (can be included if panel not balanced)
-    current <- current[, colSums(current != 0) > 0]
-    # remove any duplicate columns
-    drop <- union(which(duplicated(as.list(current),fromLast = TRUE)),which(duplicated(as.list(current),fromLast = FALSE)))
-    if (!identical(drop,integer(0))) {
-      current <- current[,-drop]
-    }
-    # Add to Breaklist (uis list)
-    BreakList <- c(BreakList,list(csis = as.matrix(current[,!names(current) %in% c("id","time")])))
+    BreakList <- c(BreakList, list(csis = clean_indicator_matrix(csis_df)))
   }
 
   ## cfesis=TRUE -------
   if (cfesis) {
-    # Create a balanced data.frame
-    df_balanced <- data.frame(id = rep(unique(id),each = Tsample),time = rep(unique(time),N))
-    # Extract the names for the balanced data.frame
-    # find the minimum time for each id
-    cfesis_names_mintime <- aggregate(df$time, by = list(df$id), min)
-    names(cfesis_names_mintime) <- c("id","mintime")
-    # remove the mintime for each id
-    cfesis_names_merged <- merge(df_balanced, cfesis_names_mintime, by = "id", sort = FALSE)
-    cfesis_names_intermed <- cfesis_names_merged[cfesis_names_merged$time != cfesis_names_merged$mintime,c("id","time")]
-    cfesis_names <- paste0("cfesis",cfesis_names_intermed$id,".",cfesis_names_intermed$time)
+    df_balanced <- data.frame(id = rep(ids, each = Tsample), time = rep(times, N))
+    cfesis_names <- paste0("cfesis", rep(ids, each = Tsample - 1), ".", rep(times[-1], N))
 
     sistlist <- do.call("list", rep(list(as.matrix(gets::sim(Tsample))), N))
     cfesis_df <- as.data.frame(as.matrix(Matrix::bdiag(sistlist)))
     names(cfesis_df) <- cfesis_names
 
-    cfesis_df <- cbind(df_balanced,cfesis_df)
-    cfesis_out <- df_balanced
+    cfesis_df <- cbind(df_balanced, cfesis_df)
+    cfesis_matched <- merge_preserve_order(df, cfesis_df, by = c("id", "time"), all.x = TRUE)
+    cfesis_base <- cfesis_matched[, !names(cfesis_matched) %in% c("id", "time"), drop = FALSE]
+    cfesis_out <- df
 
     for (i in cfesis_var) {
-      cfesis_intermed <- cfesis_df[,!names(cfesis_df) %in% c("id","time")]*mxreg[,i]
-      names(cfesis_intermed) <- paste0(i,".",names(cfesis_intermed))
+      cfesis_intermed <- cfesis_base * mxreg[, i]
+      names(cfesis_intermed) <- paste0(i, ".", names(cfesis_intermed))
 
       # Set all indicators to 0 for time periods which are not in cfesis_time
-      if(!is.null(cfesis_time)){
-        if(!is.list(cfesis_time)){
-          cfesis_intermed[,!names(cfesis_intermed) %in% c("time","id",paste0(i,".cfesis",cfesis_names_intermed$id,".",cfesis_time))] <- 0
-        } else {
-          cfesis_time_df <- data.frame()
-          # cycle through the elements of the list and create a data.frame with the ids and times
-          for(cfesis_time_len in 1:length(cfesis_time)){
-            if(is.null(cfesis_time[[cfesis_time_len]])){next}
-            cfesis_time_df <- rbind(cfesis_time_df,
-                                    data.frame(id = names(cfesis_time)[cfesis_time_len],
-                                               time = cfesis_time[[cfesis_time_len]]))
-          }
-          cfesis_intermed[,!names(cfesis_intermed) %in% c("time","id",paste0(i,".cfesis",cfesis_time_df$id,".",cfesis_time_df$time))] <- 0
-        }
-
-      }
-      cfesis_out <- cbind(cfesis_out,cfesis_intermed)
+      cfesis_intermed <- zero_excluded_times(cfesis_intermed, paste0(i, ".cfesis"), cfesis_time)
+      cfesis_out <- cbind(cfesis_out, cfesis_intermed)
     }
 
     # Set all indicators to 0 for ids which are not in cfesis_id
-    # cfesis_out[!cfesis_out$id %in% cfesis_id,!names(cfesis_df) %in% c("id","time")] <- 0
     rows_to_zero <- !cfesis_out$id %in% cfesis_id
     indicator_cols <- setdiff(names(cfesis_out), c("id", "time"))
     cfesis_out[rows_to_zero, indicator_cols] <- 0
 
-    # merge with df to ensure order is correct
-    current <- merge(df,cfesis_out,by = c("id","time"),all.x = TRUE, sort = FALSE)
-    # delete any columns that are 0 (can be included if panel not balanced)
-    current <- current[, colSums(current != 0) > 0]
-    # remove any duplicate columns
-    drop <- union(which(duplicated(as.list(current),fromLast = TRUE)),which(duplicated(as.list(current),fromLast = FALSE)))
-    if (!identical(drop,integer(0))) {
-      current <- current[,-drop]
-    }
-    # Add to Breaklist (uis list)
-    BreakList <- c(BreakList,list(cfesis = as.matrix(current[,!names(current) %in% c("id","time")])))
+    BreakList <- c(BreakList, list(cfesis = clean_indicator_matrix(cfesis_out)))
   }
 
   ## tis = TRUE ----------
   if (tis) {
-
-    # Create a balanced data.frame
-    df_balanced <- data.frame(id = rep(unique(id),each = Tsample),time = rep(unique(time),N))
-    # Extract the names for the balanced data.frame
-    # find the minimum time for each id
-    tis_names_mintime <- aggregate(df$time, by = list(df$id), min)
-    names(tis_names_mintime) <- c("id","mintime")
-    # remove the mintime for each id
-    tis_names_merged <- merge(df_balanced, tis_names_mintime, by = "id", sort = FALSE)
-    tis_names_intermed <- tis_names_merged[tis_names_merged$time != tis_names_merged$mintime,c("id","time")]
-
-    tis_names <- paste0("tis",tis_names_intermed$id,".",tis_names_intermed$time)
+    df_balanced <- data.frame(id = rep(ids, each = Tsample), time = rep(times, N))
+    tis_names <- paste0("tis", rep(ids, each = Tsample - 1), ".", rep(times[-1], N))
 
     tistlist <- do.call("list", rep(list(as.matrix(gets::tim(Tsample))), N))
     tis_df <- as.data.frame(as.matrix(Matrix::bdiag(tistlist)))
     names(tis_df) <- tis_names
 
-    tis_df <- cbind(df_balanced,tis_df)
+    tis_df <- cbind(df_balanced, tis_df)
 
     # Set all indicators to 0 for ids which are not in tis_id
-    tis_df[!tis_df$id %in% tis_id,!names(tis_df) %in% c("id","time")] <- 0
+    tis_df[!tis_df$id %in% tis_id, !names(tis_df) %in% c("id", "time")] <- 0
 
     # Set all indicators to 0 for time periods which are not in tis_time
-    if(!is.null(tis_time)){
-      if(!is.list(tis_time)){
-        tis_df[,!names(tis_df) %in% c("time","id",paste0("tis",tis_names_intermed$id,".",tis_time))] <- 0
-      } else {
-        tis_time_df <- data.frame()
-        # cycle through the elements of the list and create a data.frame with the ids and times
-        for(tis_time_len in 1:length(tis_time)){
-          if(is.null(tis_time[[tis_time_len]])){next}
-          tis_time_df <- rbind(tis_time_df,
-                               data.frame(id = names(tis_time)[tis_time_len],
-                                          time = tis_time[[tis_time_len]]))
-        }
-        tis_df[,!names(tis_df) %in% c("time","id",paste0("tis",tis_time_df$id,".",tis_time_df$time))] <- 0
-      }
-    }
+    tis_df <- zero_excluded_times(tis_df, "tis", tis_time)
 
-    # merge with df to ensure order is correct
-    current <- merge(df,tis_df,by = c("id","time"),all.x = TRUE, sort = FALSE)
-    # delete any columns that are 0 (can be included if panel not balanced)
-    current <- current[, colSums(current != 0) > 0]
-    # remove any duplicate columns
-    drop <- union(which(duplicated(as.list(current),fromLast = TRUE)),which(duplicated(as.list(current),fromLast = FALSE)))
-    if (!identical(drop,integer(0))) {
-      current <- current[,-drop]
-    }
-
-    # Add to Breaklist (uis list)
-    BreakList <- c(BreakList,list(tis = as.matrix(current[,!names(current) %in% c("id","time")])))
+    current <- merge_preserve_order(df, tis_df, by = c("id", "time"), all.x = TRUE)
+    BreakList <- c(BreakList, list(tis = clean_indicator_matrix(current)))
   }
 
 
